@@ -125,22 +125,14 @@ RESTORATION_MODELS: dict[str, ModelEntry] = {
         sha256="6ec6542dde73fbc2086d252a041b41881e3194eaa0bac964348e6f7e8aad007c",
         description="Older lada generic restoration model.",
     ),
-    "basicvsrpp-bj-pov": ModelEntry(
-        name="basicvsrpp-bj-pov",
-        filename="lada_mosaic_restoration_model_bj_pov.pth",
-        url=f"{_HF_BASE}/lada_mosaic_restoration_model_bj_pov.pth",
-        family="restoration",
-        backend="basicvsrpp",
-        sha256="b79de6fcb1fcafd3ce7c954f4ac788be448ec2d82c6e688aaf18b8ba48fb5b47",
-        description="Specialized lada restoration model for BJ/POV content.",
-    ),
     "deepmosaics": ModelEntry(
         name="deepmosaics",
         filename="clean_youknow_video.pth",
-        # Original DeepMosaics weight; mirrored by the lada project under the
-        # ``lada-3rd-party`` HF repo. The Google Drive copy used by lada upstream
-        # requires a confirm cookie, so we use the HF mirror.
-        url="https://huggingface.co/ladaapp/lada-3rd-party/resolve/main/clean_youknow_video.pth",
+        # Original DeepMosaics weight, hosted on Google Drive. lada upstream
+        # uses the same URL in its install docs — the ``confirm=t`` query
+        # parameter bypasses Google's virus-scan interstitial so a plain
+        # ``urlopen`` request returns the binary directly.
+        url="https://drive.usercontent.google.com/download?id=1ulct4RhRxQp1v5xwEmUH7xz7AK42Oqlw&export=download&confirm=t",
         family="restoration",
         backend="deepmosaics",
         sha256="5643ca297c13920b8ffd39a0d85296e494683a69e5e8204d662653d24c582766",
@@ -159,7 +151,7 @@ def list_detection_model_names() -> list[str]:
 
 def list_restoration_model_names() -> list[str]:
     """Return restoration model names in display order, default first."""
-    order = ["basicvsrpp-v1.2", "basicvsrpp-v1.1", "basicvsrpp-bj-pov", "deepmosaics"]
+    order = ["basicvsrpp-v1.2", "basicvsrpp-v1.1", "deepmosaics"]
     return [n for n in order if n in RESTORATION_MODELS] + [
         n for n in RESTORATION_MODELS if n not in order
     ]

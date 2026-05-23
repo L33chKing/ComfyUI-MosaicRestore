@@ -1,8 +1,9 @@
 # ComfyUI-MosaicRestore
-
+ ![#1](preview.png) 
 A lightweight ComfyUI custom node that detects and restores mosaic / pixelated regions in images.
 
 Based on the inference pipeline of [ladaapp/lada](https://github.com/ladaapp/lada).
+
 
 ## Features
 
@@ -18,8 +19,6 @@ Based on the inference pipeline of [ladaapp/lada](https://github.com/ladaapp/lad
 
 1. Drop this folder into `ComfyUI/custom_nodes/`.
 2. Restart ComfyUI. The node will pip-install `ultralytics` on first import if it is missing.
-3. Add the `Mosaic Restore` node and pick a detection + restoration model. The first run will
-   download the requested weights.
 
 ## Node inputs
 
@@ -56,12 +55,11 @@ Restoration models (`restoration_model`):
 
 | Name                    | Size   | Notes                                                  |
 | ----------------------- | ------ | ------------------------------------------------------ |
-| `basicvsrpp-v1.2`       | ~78 MB | **Default.** Best general-purpose quality.             |
-| `basicvsrpp-v1.1`       | ~78 MB | Older lada generic model. Kept for A/B comparisons.    |
-| `basicvsrpp-bj-pov`     | ~78 MB | Specialized lada model for BJ/POV content.             |
-| `deepmosaics`           | ~278 MB| Legacy DeepMosaics model. Comparison baseline only — quality is well below the BasicVSR++ checkpoints. |
+| `basicvsrpp-v1.2`       | ~78 MB  | **Default.** Best general-purpose quality.            |
+| `basicvsrpp-v1.1`       | ~78 MB  | Older lada generic model. Kept for A/B comparisons.   |
+| `deepmosaics`           | ~102 MB | Legacy DeepMosaics model, downloaded from Google Drive (the URL lada upstream uses). Comparison baseline only — quality is well below the BasicVSR++ checkpoints. |
 
-## How it works (per image)
+## How it works 
 
 1. **Detect** — YOLO11 segmentation produces a list of mosaic boxes + masks.
 2. For each detection: **crop** a 256×256 patch around the box (with context border), resize, pad.
