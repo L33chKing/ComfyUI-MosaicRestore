@@ -1,0 +1,23 @@
+                    GNU AFFERO GENERAL PUBLIC LICENSE
+                       Version 3, 19 November 2007
+
+  This custom node combines code derived from:
+    - ladaapp/lada              (AGPL-3.0)
+      https://github.com/ladaapp/lada
+    - open-mmlab/mmagic         (Apache-2.0; BasicVSR++ generator code)
+      https://github.com/open-mmlab/mmagic
+    - HypoX64/DeepMosaics       (GPL-3.0; BVDNet generator code)
+      https://github.com/HypoX64/DeepMosaics
+
+  As required by the AGPL-3.0 obligations of lada, the combined work is
+  distributed under the terms of the GNU Affero General Public License,
+  version 3 (or, at your option, any later version).
+
+  See https://www.gnu.org/licenses/agpl-3.0.html for the full text of the
+  license. The Apache-2.0 and GPL-3.0 portions retain their respective
+  notices in the corresponding source files.
+
+----------------------------------------------------------------------
+
+The full text of the GNU Affero General Public License v3.0 can be found at
+https://www.gnu.org/licenses/agpl-3.0.txt and is included by reference.

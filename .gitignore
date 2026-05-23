@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local model cache (used only when ComfyUI's ``folder_paths`` isn't available;
+# real ComfyUI installs cache weights under ``ComfyUI/models/mosaic_restore/``).
+models_cache/
+
+# Model weight files anywhere under the repo — never commit these. They are
+# pulled at runtime from HuggingFace.
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.bin
+*.ckpt
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.claude/

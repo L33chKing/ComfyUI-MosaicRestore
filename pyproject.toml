@@ -1,0 +1,23 @@
+[project]
+name = "comfyui-mosaicrestore"
+description = "Lightweight ComfyUI node for mosaic / pixelation restoration, based on lada."
+version = "0.1.0"
+license = { text = "AGPL-3.0-only" }
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "opencv-python",
+    "torch",
+    "torchvision",
+    "ultralytics",
+]
+
+[project.urls]
+"Upstream lada (AGPL-3.0)" = "https://github.com/ladaapp/lada"
+"DeepMosaics (GPL-3.0)" = "https://github.com/HypoX64/DeepMosaics"
+
+[tool.comfy]
+PublisherId = "comfyui-mosaicrestore"
+DisplayName = "Mosaic Restore"
+Icon = ""
