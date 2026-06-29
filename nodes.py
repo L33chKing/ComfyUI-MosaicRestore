@@ -224,11 +224,11 @@ class MosaicRestoreNode:
                     {
                         "default": False,
                         "tooltip": (
-                            "When enabled the node returns a 2x2 grid per input "
-                            "image: top-left = source, top-right = restored "
-                            "output, bottom-left = detection regions tinted red, "
-                            "bottom-right = absolute pixel-difference heatmap of "
-                            "what the restoration model changed."
+                            "When enabled the image output is replaced with a 2x2 "
+                            "grid per frame: top-left = source, top-right = "
+                            "restored output, bottom-left = detection regions "
+                            "tinted red, bottom-right = absolute pixel-difference "
+                            "heatmap of what the restoration model changed."
                         ),
                     },
                 ),
@@ -245,7 +245,7 @@ class MosaicRestoreNode:
                         ),
                     },
                 ),
-            }
+            },
         }
 
     RETURN_TYPES = ("IMAGE", "MASK")
@@ -253,8 +253,12 @@ class MosaicRestoreNode:
     FUNCTION = "restore"
     CATEGORY = "image/restoration"
     DESCRIPTION = (
-        "Detect and restore mosaic / pixelated regions in an image (or batch). "
-        "Models are auto-downloaded from HuggingFace on first use."
+        "Detect and restore mosaic / pixelated regions in an image or image "
+        "batch. Multi-frame input is auto-detected and run through BasicVSR++ "
+        "with true temporal propagation (lada video mode); single frames use "
+        "pan-augmented test-time augmentation so the flow network has real "
+        "motion to lock onto. Models are auto-downloaded from HuggingFace on "
+        "first use."
     )
 
     def restore(
@@ -272,9 +276,8 @@ class MosaicRestoreNode:
         # FP16 is meaningful only on GPU.
         effective_fp16 = bool(fp16) and torch_device.type in ("cuda",)
 
-        # Ask ComfyUI to evict other models to make room for ours. This is the
-        # standard cooperative pattern: we declare we're about to load weights
-        # on ``torch_device`` so the loader can free space if needed.
+        # Ask ComfyUI to evict other models to make room for ours. Cooperative
+        # pattern: declare we're about to load weights on ``torch_device``.
         try:
             import comfy.model_management as mm  # type: ignore
 
@@ -284,12 +287,20 @@ class MosaicRestoreNode:
             mm = None  # type: ignore
 
         bgr_inputs = _comfy_image_to_bgr_list(image)
-        outputs: List[np.ndarray] = []
-        masks: List[np.ndarray] = []
-        for idx, frame_bgr in enumerate(bgr_inputs):
+        # Auto-detect: anything past a single frame is treated as video, so
+        # BasicVSR++ runs with real temporal propagation instead of replicated
+        # stills. This is the lada-paper-matching path.
+        is_video = len(bgr_inputs) > 1
+
+        restored_frames: List[np.ndarray]
+        masks: List[np.ndarray]
+        if is_video:
             try:
-                restored, det_mask = _PIPELINE.process_image(
-                    frame_bgr,
+                # No user-facing cap on clip length: ``process_batch`` uses
+                # lada's default of 180 internally, which is effectively "the
+                # whole track" for any realistic ComfyUI input.
+                restored_frames, masks = _PIPELINE.process_batch(
+                    bgr_inputs,
                     detection_model=detection_model,
                     restoration_model=restoration_model,
                     device=torch_device,
@@ -297,22 +308,51 @@ class MosaicRestoreNode:
                     detect_face_mosaics=detect_face_mosaics,
                 )
             except Exception:
-                # Don't take the whole batch down because of one bad frame —
-                # log and keep the original. ComfyUI will still surface the
-                # exception text in the log panel.
                 logger.exception(
-                    "Mosaic restoration failed for image %d/%d; passing through original.",
-                    idx + 1,
-                    len(bgr_inputs),
+                    "Video-mode restoration failed; falling back to per-frame still mode."
                 )
-                restored = frame_bgr
-                det_mask = np.zeros(frame_bgr.shape[:2], dtype=np.uint8)
+                restored_frames = []
+                masks = []
+                for idx, frame_bgr in enumerate(bgr_inputs):
+                    try:
+                        r, m = _PIPELINE.process_image(
+                            frame_bgr,
+                            detection_model=detection_model,
+                            restoration_model=restoration_model,
+                            device=torch_device,
+                            fp16=effective_fp16,
+                            detect_face_mosaics=detect_face_mosaics,
+                        )
+                    except Exception:
+                        logger.exception("Still fallback failed for frame %d.", idx + 1)
+                        r = frame_bgr
+                        m = np.zeros(frame_bgr.shape[:2], dtype=np.uint8)
+                    restored_frames.append(r)
+                    masks.append(m)
+        else:
+            try:
+                r, m = _PIPELINE.process_image(
+                    bgr_inputs[0],
+                    detection_model=detection_model,
+                    restoration_model=restoration_model,
+                    device=torch_device,
+                    fp16=effective_fp16,
+                    detect_face_mosaics=detect_face_mosaics,
+                )
+            except Exception:
+                logger.exception("Single-image restoration failed; passing through.")
+                r = bgr_inputs[0]
+                m = np.zeros(bgr_inputs[0].shape[:2], dtype=np.uint8)
+            restored_frames = [r]
+            masks = [m]
 
-            if debug:
-                outputs.append(_build_debug_grid(frame_bgr, restored, det_mask))
-            else:
-                outputs.append(restored)
-            masks.append(det_mask)
+        if debug:
+            outputs = [
+                _build_debug_grid(src, restored, mask)
+                for src, restored, mask in zip(bgr_inputs, restored_frames, masks)
+            ]
+        else:
+            outputs = restored_frames
 
         image_out = _bgr_list_to_comfy_image(outputs)
         mask_out = _masks_to_comfy_mask(masks)

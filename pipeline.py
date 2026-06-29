@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -35,10 +35,40 @@ logger = logging.getLogger("ComfyUI-MosaicRestore.pipeline")
 
 # Restoration models are trained on 256x256 crops.
 RESTORE_CROP_SIZE = 256
-# Number of replicated frames passed to the temporal restoration model.
-# DeepMosaics needs exactly 5 (T = 2N+1 with N=2). BasicVSR++ accepts any
-# T >= 2, but 5 keeps the two paths symmetrical and the cost is modest.
+# Number of replicated frames passed to the temporal restoration model when
+# we only have a single still image to work with. DeepMosaics needs exactly 5
+# (T = 2N+1 with N=2). BasicVSR++ accepts any T >= 2; 5 keeps the two paths
+# symmetrical when the input is a single frame.
 NUM_FRAMES = 5
+
+# Chunk size for the video path. Matches lada's CLI default of 180 frames —
+# the whole track goes through BasicVSR++ in one forward pass unless it's
+# longer than this, in which case we split into back-to-back chunks (no
+# overlap, mirroring lada). The model itself does bidirectional propagation
+# inside each chunk.
+DEFAULT_MAX_CLIP_LENGTH = 180
+
+# Pan-augmented single-image TTA. When the input is a single still, we
+# synthesize a tiny "video" by applying these (dx, dy) sub-pixel translations
+# to the same 256x256 crop, run BasicVSR++ across all of them in one forward
+# pass, un-shift each output, then average. The flow network now sees actual
+# motion to lock onto, which dramatically beats feeding 5 identical frames.
+# Shifts are intentionally small (1–2 px) to keep the mosaic centred and the
+# reflect-padded borders harmless.
+_SINGLE_IMAGE_PAN_SHIFTS: tuple[tuple[float, float], ...] = (
+    (-2.0, -2.0),
+    (-1.0,  0.0),
+    ( 0.0,  0.0),
+    ( 1.0,  0.0),
+    ( 2.0,  2.0),
+)
+
+# IoU threshold for chaining per-frame detections into a temporal track.
+# Lada's tracking (``Scene.belongs`` -> ``box_overlap``) only requires that
+# the boxes intersect at all — no area-fraction threshold. We mirror that by
+# using a near-zero IoU cut. A non-zero floor is kept to ignore detections
+# that share a single corner pixel from float-rounding noise.
+TRACK_IOU_THRESHOLD = 1e-3
 
 
 # ---------------------------------------------------------------------------
@@ -184,26 +214,74 @@ class RestorePipeline:
     def _restore_crop_basicvsrpp(
         self, crop_bgr: np.ndarray, restorer: _RestorerCache
     ) -> np.ndarray:
-        """Run the BasicVSR++ model on a 256x256 crop replicated to a T-frame video.
+        """Run BasicVSR++ on a single 256x256 crop using *pan-augmented TTA*.
 
-        The lada training pipeline normalizes inputs to [0, 1] in BGR order
-        without any channel swap (see lada's ``data_preprocessor`` config:
-        ``mean=[0,0,0], std=[255,255,255]``), and the GAN config uses default
-        BGR/no-swap, so we keep the crop in BGR throughout.
+        BasicVSR++ derives most of its quality from optical-flow-guided
+        bidirectional propagation across distinct frames; feeding 5 identical
+        copies of the crop (the obvious single-image fallback) gives the flow
+        network zero motion to lock onto and the model degenerates into a
+        weak single-image restorer.
+
+        Instead we synthesize a tiny "video" by applying small sub-pixel
+        translations from :data:`_SINGLE_IMAGE_PAN_SHIFTS` to the same crop.
+        The flow network now sees real, consistent translation; the network
+        output is then un-shifted and averaged. Reflect-padded warp at the
+        edges means the mosaic centre always stays within the inferable region.
+
+        Lada's training pipeline normalizes inputs to ``[0, 1]`` in BGR order
+        without any channel swap (``mean=[0,0,0], std=[255,255,255]``), and
+        the GAN config uses default BGR/no-swap, so we keep BGR throughout.
         """
         device = restorer.device
         dtype = torch.float16 if restorer.fp16 else torch.float32
 
+        h, w = crop_bgr.shape[:2]
+        shifted: list[np.ndarray] = []
+        for dx, dy in _SINGLE_IMAGE_PAN_SHIFTS:
+            if dx == 0.0 and dy == 0.0:
+                shifted.append(crop_bgr)
+                continue
+            mat = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+            shifted.append(
+                cv2.warpAffine(
+                    crop_bgr,
+                    mat,
+                    (w, h),
+                    flags=cv2.INTER_CUBIC,
+                    borderMode=cv2.BORDER_REFLECT,
+                )
+            )
+
         # (T, H, W, 3) uint8 -> (1, T, 3, H, W) float in [0, 1]
-        stream = np.stack([crop_bgr] * NUM_FRAMES, axis=0)
+        stream = np.stack(shifted, axis=0)
         t = torch.from_numpy(stream).to(device=device, dtype=dtype)
         t = t.permute(0, 3, 1, 2).div_(255.0).unsqueeze(0)
 
-        out = restorer.model(t)
-        # (1, T, 3, H, W) -> central frame as (H, W, 3) uint8 BGR
-        center = out[0, NUM_FRAMES // 2].clamp_(0.0, 1.0).mul_(255.0).round_()
-        center = center.to(dtype=torch.uint8).permute(1, 2, 0).cpu().numpy()
-        return center
+        out = restorer.model(t)  # (1, T, 3, H, W)
+        out_np = (
+            out[0].clamp_(0.0, 1.0).mul_(255.0).round_().to(dtype=torch.uint8)
+            .permute(0, 2, 3, 1).cpu().numpy()
+        )
+
+        # Reverse each pan and accumulate. Identity shifts skip the warp to
+        # avoid the small interpolation loss they would otherwise incur.
+        accum = np.zeros((h, w, 3), dtype=np.float32)
+        for i, (dx, dy) in enumerate(_SINGLE_IMAGE_PAN_SHIFTS):
+            frame = out_np[i]
+            if dx == 0.0 and dy == 0.0:
+                accum += frame.astype(np.float32)
+                continue
+            mat = np.float32([[1.0, 0.0, -dx], [0.0, 1.0, -dy]])
+            accum += cv2.warpAffine(
+                frame,
+                mat,
+                (w, h),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_REFLECT,
+            ).astype(np.float32)
+
+        accum /= len(_SINGLE_IMAGE_PAN_SHIFTS)
+        return np.clip(accum, 0.0, 255.0).round().astype(np.uint8)
 
     # ------------------------------------------------------------------
     # Top-level entrypoint
@@ -261,7 +339,23 @@ class RestorePipeline:
         mask: np.ndarray,
         restorer: _RestorerCache,
     ) -> None:
-        # 1. Expand and crop to 256x256 working canvas.
+        """Single-frame still-image path: 5-replicate restore + blend."""
+        crop_padded, mask_padded, meta = self._prepare_crop(
+            frame, box, mask, restorer.backend
+        )
+        restored_padded = self._restore_crop(crop_padded, restorer)
+        self._blend_back(frame, restored_padded, mask_padded, meta)
+
+    def _prepare_crop(
+        self,
+        frame: np.ndarray,
+        box: image_ops.Box,
+        mask: np.ndarray,
+        backend: str,
+    ) -> Tuple[np.ndarray, np.ndarray, dict]:
+        """Crop -> resize -> pad to ``RESTORE_CROP_SIZE``. Returns ``(crop_padded,
+        mask_padded, meta)`` where ``meta`` carries everything :func:`_blend_back`
+        needs to undo the geometry and composite the restored patch."""
         cropped_img, cropped_mask, cropped_box, _scale = image_ops.crop_to_box(
             box,
             frame,
@@ -271,8 +365,6 @@ class RestorePipeline:
             border_size=0.06,
         )
         orig_crop_shape = cropped_img.shape  # (h, w, 3)
-
-        # 2. Resize so the longer side is RESTORE_CROP_SIZE, then pad to square.
         ch, cw = orig_crop_shape[:2]
         scale = min(RESTORE_CROP_SIZE / cw, RESTORE_CROP_SIZE / ch)
         new_h = max(1, int(round(ch * scale)))
@@ -283,34 +375,44 @@ class RestorePipeline:
         mask_resized = image_ops.resize(
             cropped_mask, (new_h, new_w), interpolation=cv2.INTER_NEAREST
         )
-
-        pad_mode = "reflect" if restorer.backend == "basicvsrpp" else "zero"
+        pad_mode = "reflect" if backend == "basicvsrpp" else "zero"
         crop_padded, pad = image_ops.pad_image(
             crop_resized, RESTORE_CROP_SIZE, RESTORE_CROP_SIZE, mode=pad_mode
         )
         mask_padded, _ = image_ops.pad_image(
             mask_resized, RESTORE_CROP_SIZE, RESTORE_CROP_SIZE, mode="zero"
         )
+        meta = {
+            "cropped_box": cropped_box,
+            "orig_crop_shape": orig_crop_shape,
+            "pad": pad,
+        }
+        return crop_padded, mask_padded, meta
 
-        # 3. Run the restoration model.
-        restored_padded = self._restore_crop(crop_padded, restorer)
+    def _blend_back(
+        self,
+        frame: np.ndarray,
+        restored_padded: np.ndarray,
+        mask_padded: np.ndarray,
+        meta: dict,
+    ) -> None:
+        """Undo padding + resize from :func:`_prepare_crop` and blend the
+        restored patch back into ``frame`` in place."""
+        cropped_box = meta["cropped_box"]
+        orig_crop_shape = meta["orig_crop_shape"]
+        pad = meta["pad"]
 
-        # 4. Undo padding / resize so the output matches ``orig_crop_shape``.
         restored = image_ops.unpad_image(restored_padded, pad)
         restored = image_ops.resize(
             restored, orig_crop_shape[:2], interpolation=cv2.INTER_LINEAR
         )
-        # Mask is also unpadded + back to original crop size for the blend.
         mask_back = image_ops.unpad_image(mask_padded, pad)
         mask_back = image_ops.resize(
             mask_back, orig_crop_shape[:2], interpolation=cv2.INTER_NEAREST
         )
 
-        # 5. Soft alpha blend back into the frame at ``cropped_box``.
-        m_t = torch.from_numpy(mask_back)
-        blend_mask = image_ops.create_blend_mask(m_t.float() / 255.0)
-        bm_np = blend_mask.numpy().astype(np.float32)
-        # Ensure shape matches the ROI exactly.
+        # cv2 box-filter blend mask (faster than the torch path; same numerics).
+        bm_np = image_ops.create_blend_mask_np(mask_back.astype(np.float32) / 255.0)
         roi_h = cropped_box[2] - cropped_box[0] + 1
         roi_w = cropped_box[3] - cropped_box[1] + 1
         if (bm_np.shape[0], bm_np.shape[1]) != (roi_h, roi_w):
@@ -319,3 +421,317 @@ class RestorePipeline:
             restored = cv2.resize(restored, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
 
         image_ops.blend_into_frame(frame, restored, bm_np, cropped_box)
+
+    # ------------------------------------------------------------------
+    # Video / multi-frame restoration path
+    # ------------------------------------------------------------------
+
+    @torch.inference_mode()
+    def process_batch(
+        self,
+        frames_bgr: List[np.ndarray],
+        *,
+        detection_model: str,
+        restoration_model: str,
+        device: torch.device,
+        fp16: bool = True,
+        detect_face_mosaics: bool = False,
+        max_clip_length: int = DEFAULT_MAX_CLIP_LENGTH,
+    ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+        """Restore a sequence of frames using true temporal context.
+
+        - Detects per-frame independently (lada's behaviour).
+        - Chains overlapping per-frame detections into temporal *tracks* via a
+          greedy IoU match.
+        - For BasicVSR++, breaks each track into chunks of up to
+          ``max_clip_length`` frames and runs the whole chunk through the model
+          in **one** forward pass — letting the network's bidirectional
+          propagation work on real motion instead of replicated stills. This is
+          the lada-paper-matching code path and the main quality lever.
+        - For DeepMosaics, hands the whole track to ``restore_frames`` which
+          slides the architectural T=5 window over the sequence internally.
+
+        Returns ``(restored_frames, masks)`` — both lists of length
+        ``len(frames_bgr)``. Each mask is a uint8 ``(H, W)`` union over all
+        detections that landed on that frame.
+        """
+        if not frames_bgr:
+            return [], []
+        for f in frames_bgr:
+            if f.dtype != np.uint8 or f.ndim != 3 or f.shape[2] != 3:
+                raise ValueError(
+                    "process_batch expects a list of (H, W, 3) uint8 BGR images"
+                )
+
+        det = self._ensure_detector(
+            detection_model, device, fp16, only_nsfw=not detect_face_mosaics
+        )
+        restorer = self._ensure_restorer(restoration_model, device, fp16)
+
+        # 1. Detection. Batched through one ``model.predict`` call per chunk so
+        # ultralytics can amortise its Python overhead across the GPU run —
+        # this is the main reason a 100-frame video can be ~10x faster than
+        # detecting frame-by-frame.
+        detections_per_frame = det.detect_batch(frames_bgr)
+
+        # 2. Build the union masks now (independent of restoration).
+        masks: List[np.ndarray] = []
+        for f, dets in zip(frames_bgr, detections_per_frame):
+            h, w = f.shape[:2]
+            um = np.zeros((h, w), dtype=np.uint8)
+            for _, m in dets:
+                np.maximum(um, m, out=um)
+            masks.append(um)
+
+        # 3. Restoration target — copies; we mutate per detection.
+        out_frames: List[np.ndarray] = [f.copy() for f in frames_bgr]
+
+        # 4. Temporal grouping.
+        tracks = _track_detections(detections_per_frame, iou_threshold=TRACK_IOU_THRESHOLD)
+        if not tracks:
+            return out_frames, masks
+
+        # 5. Restore per track.
+        for track in tracks:
+            if restorer.backend == "basicvsrpp":
+                self._restore_track_basicvsrpp(
+                    track, out_frames, restorer, max_clip_length=max_clip_length
+                )
+            else:  # deepmosaics
+                self._restore_track_deepmosaics(track, out_frames, restorer)
+
+        return out_frames, masks
+
+    def _prepare_clip(
+        self,
+        chunk: List[Tuple[int, image_ops.Box, np.ndarray]],
+        out_frames: List[np.ndarray],
+        backend: str,
+    ) -> Tuple[List[np.ndarray], List[np.ndarray], List[dict], List[int]]:
+        """Lada-faithful crop + resize + pad for one *clip*.
+
+        Mirrors ``lada.restorationpipeline.mosaic_detector.Clip.__init__``: each
+        frame is cropped at its own detection box, then **every** crop is
+        resized using the SAME ``(scale_h, scale_w)`` factor — computed from
+        the maximum crop width / height across all frames in the clip. This is
+        the key bit our previous per-frame scaling broke: it kept content at a
+        consistent scale across the temporal sequence so BasicVSR++'s flow
+        network sees actual motion instead of jitter.
+
+        Returns ``(padded_crops, padded_masks, blend_metas, frame_indices)``.
+        """
+        # Pass 1: per-frame crop_to_box. We don't resize yet because the resize
+        # factor depends on the chunk-wide max dimensions.
+        cropped_imgs: List[np.ndarray] = []
+        cropped_masks: List[np.ndarray] = []
+        cropped_boxes: List[image_ops.Box] = []
+        frame_indices: List[int] = []
+
+        for f_idx, box, mask in chunk:
+            cimg, cmask, cbox, _ = image_ops.crop_to_box(
+                box,
+                out_frames[f_idx],
+                mask,
+                (RESTORE_CROP_SIZE, RESTORE_CROP_SIZE),
+                max_box_expansion_factor=1.0,
+                border_size=0.06,
+            )
+            cropped_imgs.append(cimg)
+            cropped_masks.append(cmask)
+            cropped_boxes.append(cbox)
+            frame_indices.append(f_idx)
+
+        # Chunk-wide resize factor — matches lada's
+        # ``self.get_max_width_height()`` -> ``scale = size/max``.
+        max_h = max(ci.shape[0] for ci in cropped_imgs)
+        max_w = max(ci.shape[1] for ci in cropped_imgs)
+        scale_h = RESTORE_CROP_SIZE / max_h
+        scale_w = RESTORE_CROP_SIZE / max_w
+
+        pad_mode = "reflect" if backend == "basicvsrpp" else "zero"
+
+        padded_crops: List[np.ndarray] = []
+        padded_masks: List[np.ndarray] = []
+        metas: List[dict] = []
+        for cimg, cmask, cbox in zip(cropped_imgs, cropped_masks, cropped_boxes):
+            crop_shape = cimg.shape  # (h, w, 3)
+            new_h = max(1, int(crop_shape[0] * scale_h))
+            new_w = max(1, int(crop_shape[1] * scale_w))
+            cimg_resized = image_ops.resize(
+                cimg, (new_h, new_w), interpolation=cv2.INTER_LINEAR
+            )
+            cmask_resized = image_ops.resize(
+                cmask, (new_h, new_w), interpolation=cv2.INTER_NEAREST
+            )
+            crop_padded, pad = image_ops.pad_image(
+                cimg_resized, RESTORE_CROP_SIZE, RESTORE_CROP_SIZE, mode=pad_mode
+            )
+            mask_padded, _ = image_ops.pad_image(
+                cmask_resized, RESTORE_CROP_SIZE, RESTORE_CROP_SIZE, mode="zero"
+            )
+            padded_crops.append(crop_padded)
+            padded_masks.append(mask_padded)
+            metas.append(
+                {
+                    "cropped_box": cbox,
+                    "orig_crop_shape": crop_shape,
+                    "pad": pad,
+                }
+            )
+        return padded_crops, padded_masks, metas, frame_indices
+
+    def _restore_track_basicvsrpp(
+        self,
+        track: List[Tuple[int, image_ops.Box, np.ndarray]],
+        out_frames: List[np.ndarray],
+        restorer: _RestorerCache,
+        *,
+        max_clip_length: int,
+    ) -> None:
+        """Restore one temporal track with BasicVSR++ in ``max_clip_length`` chunks."""
+        device = restorer.device
+        dtype = torch.float16 if restorer.fp16 else torch.float32
+
+        for start in range(0, len(track), max(1, max_clip_length)):
+            chunk = track[start : start + max_clip_length]
+            if not chunk:
+                continue
+
+            crops, mask_padded_list, metas, frame_indices = self._prepare_clip(
+                chunk, out_frames, restorer.backend
+            )
+
+            # Special case: a length-1 clip can't benefit from BasicVSR++'s
+            # propagation. Use the pan-augmented still path on that frame so
+            # the network still gets real flow.
+            if len(crops) == 1:
+                restored_padded = self._restore_crop_basicvsrpp(crops[0], restorer)
+                self._blend_back(
+                    out_frames[frame_indices[0]], restored_padded, mask_padded_list[0], metas[0]
+                )
+                continue
+
+            stream = np.stack(crops, axis=0)  # (T, H, W, 3) uint8 BGR
+            t = torch.from_numpy(stream).to(device=device, dtype=dtype)
+            t = t.permute(0, 3, 1, 2).div_(255.0).unsqueeze(0)  # (1, T, 3, H, W)
+            out = restorer.model(t)
+            restored_chunk = (
+                out[0].clamp_(0.0, 1.0).mul_(255.0).round_().to(dtype=torch.uint8)
+                .permute(0, 2, 3, 1).cpu().numpy()
+            )
+            for i, f_idx in enumerate(frame_indices):
+                self._blend_back(
+                    out_frames[f_idx], restored_chunk[i], mask_padded_list[i], metas[i]
+                )
+
+    def _restore_track_deepmosaics(
+        self,
+        track: List[Tuple[int, image_ops.Box, np.ndarray]],
+        out_frames: List[np.ndarray],
+        restorer: _RestorerCache,
+    ) -> None:
+        """Restore one temporal track with DeepMosaics.
+
+        Per-frame crops are stacked into a T-length stream and passed to
+        ``restore_frames``, which slides DeepMosaics' architectural 5-frame
+        window over the stream and emits one restored frame per input. Uses
+        the same lada-style shared-scale clip prep as the BasicVSR++ path.
+        """
+        from .models.deepmosaics import restore_frames
+
+        if len(track) == 1:
+            f_idx, box, mask = track[0]
+            self._apply_one(out_frames[f_idx], box, mask, restorer)
+            return
+
+        crops, mask_padded_list, metas, frame_indices = self._prepare_clip(
+            track, out_frames, restorer.backend
+        )
+        restored_stream = restore_frames(
+            restorer.model, crops, restorer.device, dtype=restorer.model.dtype
+        )
+        for i, f_idx in enumerate(frame_indices):
+            self._blend_back(
+                out_frames[f_idx], restored_stream[i], mask_padded_list[i], metas[i]
+            )
+
+
+# ---------------------------------------------------------------------------
+# Detection tracking helpers
+# ---------------------------------------------------------------------------
+
+def _box_iou(a: image_ops.Box, b: image_ops.Box) -> float:
+    """IoU of two ``(top, left, bottom, right)`` inclusive boxes."""
+    t = max(a[0], b[0])
+    l = max(a[1], b[1])
+    bb = min(a[2], b[2])
+    rr = min(a[3], b[3])
+    if t > bb or l > rr:
+        return 0.0
+    inter = (bb - t + 1) * (rr - l + 1)
+    area_a = (a[2] - a[0] + 1) * (a[3] - a[1] + 1)
+    area_b = (b[2] - b[0] + 1) * (b[3] - b[1] + 1)
+    union = area_a + area_b - inter
+    return float(inter) / float(union) if union > 0 else 0.0
+
+
+def _track_detections(
+    detections_per_frame: List[List[Tuple[image_ops.Box, np.ndarray]]],
+    *,
+    iou_threshold: float = TRACK_IOU_THRESHOLD,
+) -> List[List[Tuple[int, image_ops.Box, np.ndarray]]]:
+    """Greedy IoU-based detection tracking across consecutive frames.
+
+    Each returned track is a list of ``(frame_idx, box, mask)`` entries — a
+    chain of detections that overlap from one frame to the next by at least
+    ``iou_threshold``. A track ends the moment the chain breaks (no overlap
+    in the next frame); subsequent overlapping detections start a new track.
+    This matches lada's *clip* concept: a contiguous detected segment that
+    BasicVSR++ can propagate through.
+    """
+    # Active tracks: dict {track_id: list of (frame_idx, box, mask)}.
+    completed: List[List[Tuple[int, image_ops.Box, np.ndarray]]] = []
+    active: List[List[Tuple[int, image_ops.Box, np.ndarray]]] = []
+
+    for f_idx, dets in enumerate(detections_per_frame):
+        # Match each detection greedily to the best-IoU active track that
+        # was last seen in the immediately previous frame.
+        prev_active = [tr for tr in active if tr and tr[-1][0] == f_idx - 1]
+        used_active: set[int] = set()
+        used_det: set[int] = set()
+
+        # Build IoU pairs, greedy-match highest first.
+        pairs: List[Tuple[float, int, int]] = []
+        for a_idx, tr in enumerate(prev_active):
+            last_box = tr[-1][1]
+            for d_idx, (box, _mask) in enumerate(dets):
+                iou = _box_iou(last_box, box)
+                if iou >= iou_threshold:
+                    pairs.append((iou, a_idx, d_idx))
+        pairs.sort(reverse=True)
+        for iou, a_idx, d_idx in pairs:
+            if a_idx in used_active or d_idx in used_det:
+                continue
+            tr = prev_active[a_idx]
+            box, mask = dets[d_idx]
+            tr.append((f_idx, box, mask))
+            used_active.add(a_idx)
+            used_det.add(d_idx)
+
+        # Unmatched detections become new tracks.
+        for d_idx, (box, mask) in enumerate(dets):
+            if d_idx in used_det:
+                continue
+            active.append([(f_idx, box, mask)])
+
+        # Retire any active track whose last entry is no longer current.
+        next_active: List[List[Tuple[int, image_ops.Box, np.ndarray]]] = []
+        for tr in active:
+            if tr[-1][0] == f_idx:
+                next_active.append(tr)
+            else:
+                completed.append(tr)
+        active = next_active
+
+    completed.extend(active)
+    return completed

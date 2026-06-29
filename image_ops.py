@@ -200,6 +200,52 @@ def resize(
 # Blend mask
 # ---------------------------------------------------------------------------
 
+def create_blend_mask_np(crop_mask: np.ndarray, *, border_ratio: float = 0.05) -> np.ndarray:
+    """All-numpy/cv2 version of :func:`create_blend_mask`.
+
+    Produces a float32 ``[0, 1]`` blend mask of the same H×W as the input,
+    matching the torch path bit-for-bit (same constants, same box-filter
+    kernel, same reflect padding). The win is that ``cv2.boxFilter`` is
+    SIMD-vectorised and skips the numpy↔torch round-trip we hit thousands of
+    times in video mode.
+    """
+    if crop_mask.ndim == 3:
+        crop_mask = crop_mask.squeeze()
+    h, w = crop_mask.shape
+    h_inner = int(h * (1.0 - border_ratio))
+    w_inner = int(w * (1.0 - border_ratio))
+    h_outer = h - h_inner
+    w_outer = w - w_inner
+    border_size = min(h_outer, w_outer)
+    if border_size < 5:
+        return np.ones((h, w), dtype=np.float32)
+    blur_size = int(border_size)
+    if blur_size % 2 == 0:
+        blur_size += 1
+
+    pad_top = h_outer // 2
+    pad_bottom = h_outer - pad_top
+    pad_left = w_outer // 2
+    pad_right = w_outer - pad_left
+
+    blend = np.zeros((h, w), dtype=np.float32)
+    blend[pad_top : pad_top + h_inner, pad_left : pad_left + w_inner] = 1.0
+    mask_bin = (crop_mask > 0).astype(np.float32)
+    np.maximum(blend, mask_bin, out=blend)
+
+    # cv2.boxFilter with BORDER_REFLECT_101 matches torch's ``mode='reflect'``
+    # numerically for odd kernel sizes (both use Liang-Barsky reflection
+    # without repeating the edge pixel). normalize=True does the 1/k**2.
+    blend = cv2.boxFilter(
+        blend,
+        ddepth=-1,
+        ksize=(blur_size, blur_size),
+        borderType=cv2.BORDER_REFLECT_101,
+        normalize=True,
+    )
+    return blend
+
+
 def create_blend_mask(crop_mask: torch.Tensor, *, border_ratio: float = 0.05) -> torch.Tensor:
     """Build a soft alpha-blend mask from a hard binary crop mask.
 

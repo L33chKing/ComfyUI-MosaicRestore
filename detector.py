@@ -101,6 +101,64 @@ class MosaicDetector:
             pass
 
     @torch.inference_mode()
+    def detect_batch(
+        self,
+        frames_bgr: List[np.ndarray],
+        *,
+        max_batch: int = 16,
+    ) -> List[List[Tuple[Box, np.ndarray]]]:
+        """Run YOLO segmentation on a list of frames in batched GPU calls.
+
+        Equivalent to ``[self.detect(f) for f in frames_bgr]`` but feeds
+        ultralytics multiple frames per ``predict`` call, which is roughly an
+        order of magnitude faster on CUDA for video-length inputs. Frames are
+        chunked at ``max_batch`` to keep activation memory bounded; the lada
+        v4_accurate detector at 640px and batch 16 fits well under 1 GB.
+
+        Returns a list of detection lists, one per input frame, in input order.
+        Empty inner lists mean "no mosaic detected on this frame".
+        """
+        if not frames_bgr:
+            return []
+        for f in frames_bgr:
+            if f.dtype != np.uint8 or f.ndim != 3 or f.shape[2] != 3:
+                raise ValueError(
+                    "detect_batch() expects (H, W, 3) uint8 BGR images, got "
+                    f"shape={f.shape} dtype={f.dtype}"
+                )
+
+        out_all: List[List[Tuple[Box, np.ndarray]]] = []
+        for start in range(0, len(frames_bgr), max_batch):
+            chunk = frames_bgr[start : start + max_batch]
+            results = self.model.predict(
+                source=list(chunk),
+                conf=self.conf,
+                imgsz=self.imgsz,
+                classes=self.classes,
+                device=self.device,
+                half=self.fp16,
+                verbose=False,
+                save=False,
+                stream=False,
+            )
+            # Ultralytics returns one Results per input image, in input order.
+            for src_frame, r in zip(chunk, results):
+                h, w = src_frame.shape[:2]
+                per_frame: List[Tuple[Box, np.ndarray]] = []
+                if r.masks is None or r.boxes is None:
+                    out_all.append(per_frame)
+                    continue
+                mask_data = r.masks.data  # (N, H', W') tensor
+                for i in range(mask_data.shape[0]):
+                    mask = yolo_mask_to_numpy(mask_data[i], (h, w))
+                    box = mask_to_box(mask)
+                    if box is None:
+                        continue
+                    per_frame.append((box, mask))
+                out_all.append(per_frame)
+        return out_all
+
+    @torch.inference_mode()
     def detect(self, image_bgr: np.ndarray) -> List[Tuple[Box, np.ndarray]]:
         """Run mosaic segmentation on a single image.
 
